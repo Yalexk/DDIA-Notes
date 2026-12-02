@@ -132,3 +132,91 @@
 - Choosing the right number is hard if the total dataset size is highly variable: each partition holds a fixed fraction of the total data, so partition size **grows with the dataset**
   - If partitions are very **large**, rebalancing and recovery from node failures become expensive
   - If partitions are too **small**, they incur too much overhead
+
+#### Dynamic Partitioning
+
+- For databases that use **key range partitioning**, a fixed number of partitions with fixed boundaries would be very inconvenient: if you got the boundaries wrong, you could end up with all of the data in one partition and the others empty
+  - Reconfiguring the partition boundaries manually would be very tedious
+- So key range–partitioned databases such as HBase and RethinkDB create partitions **dynamically**
+  - When a partition grows to exceed a configured size (on HBase, the default is **10 GB**), it is **split** into two partitions so that roughly half of the data ends up on each side
+  - Conversely, if lots of data is deleted and a partition shrinks below some **lower** threshold, it can be **merged** with an adjacent partition
+  - This is similar to what happens at the top level of a B-tree
+- Each partition is assigned to one node, and each node can handle multiple partitions. After a large partition has been split, one of its halves can be transferred to another node to balance the load
+- **Advantage**: the number of partitions **adapts to the total data volume**. With a small amount of data, a small number of partitions is enough, so overheads are small; with a huge amount of data, the size of each partition stays limited to a configurable maximum
+- **Caveat**: an empty database starts off with a **single partition**, since there is no a priori information about where to draw the boundaries. While the dataset is small, all writes are processed by a single node while the others sit idle
+  - To mitigate this, HBase and MongoDB allow an initial set of partitions to be configured on an empty database (**pre-splitting**). For key range partitioning, this requires knowing in advance what the key distribution will look like
+- Dynamic partitioning is not only suitable for key range–partitioned data, but can equally be used with **hash-partitioned** data. MongoDB (since version 2.4) supports both, and splits partitions dynamically in either case
+
+#### Partitioning Proportionally to Nodes
+
+- With dynamic partitioning, the number of partitions is proportional to the **size of the dataset**. With a fixed number of partitions, the **size of each partition** is proportional to the size of the dataset. In both cases, the number of partitions is **independent of the number of nodes**
+- A third option, used by Cassandra and Ketama, is to make the number of partitions proportional to the **number of nodes**, i.e. a **fixed number of partitions per node**
+  - While the number of nodes stays the same, the size of each partition grows proportionally to the dataset size
+  - When you increase the number of nodes, the partitions become **smaller** again
+  - Since a larger data volume generally requires more nodes to store, this approach also keeps the size of each partition fairly **stable**
+- When a new node joins the cluster, it randomly chooses a fixed number of existing partitions to **split**, takes ownership of one half of each split partition, and leaves the other half in place
+  - The randomisation can produce unfair splits, but when averaged over a larger number of partitions (Cassandra uses 256 per node by default), the new node ends up taking a fair share of the load
+- Picking partition boundaries randomly requires **hash-based partitioning**, so that boundaries can be picked from the range of numbers produced by the hash function. This approach corresponds most closely to the original definition of **consistent hashing**
+
+### Operations: Automatic or Manual Rebalancing
+
+- Does rebalancing happen **automatically** or **manually**? There is a gradient between the two
+  - E.g. Couchbase, Riak and Voldemort **generate a suggested partition assignment** automatically, but require an **administrator to commit** it before it takes effect
+- Fully automated rebalancing is convenient, because there is less operational work for normal maintenance, but it can be **unpredictable**
+  - Rebalancing is an expensive operation: it requires rerouting requests and moving a large amount of data from one node to another. If not done carefully, it can **overload the network** or the nodes and harm the performance of other requests while it is in progress
+- Automation is dangerous in combination with **automatic failure detection**, because it can lead to a **cascading failure**:
+  - Say one node is overloaded and temporarily slow to respond to requests
+  - The other nodes conclude that the overloaded node is dead, and automatically rebalance the cluster to move load away from it
+  - This puts **additional load** on the overloaded node, the other nodes and the network, making the situation worse
+- For this reason, it can be a good thing to have a **human in the loop** for rebalancing. It's slower than a fully automatic process, but it can help prevent operational surprises
+
+## Request Routing
+
+- Once the data is partitioned across multiple nodes, how does a client know **which node to connect to** when making a request (which IP address and port number to read or write a given key)?
+  - As partitions are rebalanced, the assignment of partitions to nodes changes, so whoever makes the routing decision needs to stay on top of those changes
+- This is an instance of a more general problem called **service discovery**, which isn't limited to databases: any software that is accessible over a network has it, especially if it aims for high availability
+- At a high level, there are three approaches:
+  1. Allow clients to contact **any node** (e.g. via a round-robin load balancer). If that node happens to own the partition, it handles the request directly; otherwise it **forwards** the request to the appropriate node, receives the reply and passes it on to the client
+  2. Send all requests from clients to a **routing tier** first, which determines the node that should handle each request and forwards it. The routing tier doesn't handle any requests itself; it acts only as a **partition-aware load balancer**
+  3. Require that clients be **aware of the partitioning** and the assignment of partitions to nodes, so a client can connect directly to the appropriate node without any intermediary
+- In all cases, the key problem is: how does the component making the routing decision **learn about changes** in the assignment of partitions to nodes?
+  - All participants must **agree**, otherwise requests would be sent to the wrong nodes and not handled correctly. There are protocols for achieving **consensus** in a distributed system, but they are hard to implement correctly (see Chapter 9)
+
+### Coordination Services and Gossip
+
+- Many distributed data systems rely on a separate **coordination service** such as **ZooKeeper** to keep track of this cluster metadata
+  - Each node **registers** itself in ZooKeeper, and ZooKeeper maintains the **authoritative mapping** of partitions to nodes
+  - Other actors, such as the routing tier or partition-aware clients, can **subscribe** to this information in ZooKeeper
+  - Whenever a partition changes ownership, or a node is added or removed, ZooKeeper **notifies** the routing tier so it can keep its routing information up to date
+- Examples:
+  - LinkedIn's Espresso uses Helix (which relies on ZooKeeper) for cluster management, with a routing tier
+  - HBase, SolrCloud and Kafka also use ZooKeeper to track partition assignment
+  - MongoDB has a similar architecture, but relies on its own **config server** implementation and **mongos** daemons as the routing tier
+- Cassandra and Riak take a different approach: they use a **gossip protocol** among the nodes to disseminate any changes in cluster state
+  - Requests can be sent to **any node**, and that node forwards them to the appropriate node for the requested partition (approach 1)
+  - This puts **more complexity** in the database nodes but **avoids the dependency** on an external coordination service
+- Couchbase does not rebalance automatically, which simplifies the design. Normally it is configured with a routing tier called **moxi**, which learns about routing changes from the cluster nodes
+- When using a routing tier or sending requests to a random node, clients still need to find the **IP addresses** to connect to. These change less often than the assignment of partitions to nodes, so it is often sufficient to use **DNS** for this
+
+### Parallel Query Execution
+
+- So far we have focused on very simple queries that read or write a **single key** (plus scatter/gather queries in the case of document-partitioned secondary indexes). This is about the level of access supported by most NoSQL distributed datastores
+- **Massively parallel processing (MPP)** relational database products, often used for **analytics**, are much more sophisticated in the types of queries they support
+  - A typical data warehouse query contains several **join, filtering, grouping and aggregation** operations
+  - The MPP query optimiser breaks a complex query into a number of **execution stages and partitions**, many of which can be executed **in parallel** on different nodes of the cluster
+- Queries that involve scanning over **large parts of the dataset** particularly benefit from such parallel execution
+- Fast parallel execution of data warehouse queries is a specialised topic, covered further in Chapter 10
+
+## Summary
+
+- **Goal of partitioning**: spread the data and query load evenly across multiple machines, avoiding **hot spots** (nodes with disproportionately high load)
+- Two main approaches to partitioning key-value data:
+  - **Key range partitioning**: keys are sorted, and a partition owns all keys from some minimum up to some maximum. Efficient **range queries**, but a risk of hot spots if the application often accesses keys that are close together in sorted order. Partitions are typically rebalanced **dynamically** by splitting a range in two when it gets too big
+  - **Hash partitioning**: a hash function is applied to each key, and a partition owns a range of hashes. This destroys key ordering, making range queries inefficient, but may **distribute load more evenly**. Commonly used with a **fixed number of partitions**, although dynamic partitioning can also be used
+  - **Hybrid** approaches are possible, e.g. Cassandra's compound key: one part identifies the partition and the other part gives the sort order
+- Two ways to partition **secondary indexes**:
+  - **Document-partitioned (local) indexes**: the index is stored in the same partition as the primary key and value. Only one partition needs to be updated on write, but a read requires **scatter/gather** across all partitions
+  - **Term-partitioned (global) indexes**: the index is partitioned separately, using the indexed values. An update to one document may touch several index partitions, but a read can be served from a **single partition**
+- Three **rebalancing** strategies: a fixed number of partitions, dynamic partitioning, and partitioning proportionally to nodes. Avoid **hash mod N**
+- Three approaches to **request routing**: contact any node and let it forward, a partition-aware routing tier, or partition-aware clients. Changes in partition assignment are tracked by a coordination service such as **ZooKeeper**, or by a **gossip** protocol
+- By design, every partition operates mostly **independently**, which is what allows a partitioned database to scale to multiple machines. Writes that need to touch **several partitions** are much harder to reason about (what happens if the write succeeds on one partition but fails on another?), which is the subject of the following chapters
