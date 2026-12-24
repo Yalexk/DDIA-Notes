@@ -97,3 +97,44 @@
   - Retrying is only worth it for **transient errors**, e.g. a deadlock, an isolation violation, a temporary network interruption or a failover. Retrying after a permanent error (e.g. a constraint violation) is pointless
   - If the transaction also has side effects outside the database, those side effects may happen even if the transaction is aborted, e.g. sending an email shouldn't be repeated on every retry. Making several different systems commit or abort together requires something like **two-phase commit**
   - If the client process fails while retrying, any data it was trying to write to the database is lost
+
+## Weak Isolation Levels
+
+- Concurrency issues only arise when one transaction reads data that another transaction is modifying at the same time, or when two transactions concurrently try to modify the same data
+- They are hard to find during testing, because they depend on unlucky timing
+- Databases try to hide concurrency issues from application developers through **transaction isolation**
+- **Serializable isolation** means the database guarantees that the result is the same as if the transactions had run serially (one at a time), even though in reality they may have run concurrently
+- Serializable isolation comes at a cost to performance, so many databases use weaker isolation levels instead
+- Weaker isolation levels protect against some concurrency issues but not all, which can lead to several subtle bugs
+
+### Read Committed
+
+- The most basic level of transaction isolation is **read committed**, which makes two guarantees:
+  - When reading from the database, you will only see data that has been committed (no **dirty reads**)
+  - When writing to the database, you will only overwrite data that has been committed (no **dirty writes**)
+
+#### No Dirty Reads
+
+- If one transaction can see writes made by another transaction that hasn't committed yet, that is called a **dirty read**
+- Transactions running at the read committed isolation level must prevent dirty reads
+- If a transaction updates several objects, preventing dirty reads stops another transaction from seeing only some of the updated values
+- If a transaction is aborted, any writes it made are rolled back. Preventing dirty reads stops another transaction from seeing values that are later rolled back, i.e. data that was never committed
+
+#### No Dirty Writes
+
+- What happens if two transactions concurrently write to the same object? It is normally assumed that the later write overwrites the earlier one
+- But what if the earlier write is part of a transaction that hasn't committed yet, so the later write overwrites an uncommitted value? That is called a **dirty write**
+- Transactions running at the read committed isolation level must prevent dirty writes, usually by delaying the second write until the first transaction has committed or aborted
+- **Concurrency problems this avoids**: if a transaction updates several objects, two concurrent writes can interleave so that some objects end up with values from the first transaction and others with values from the second. Preventing dirty writes avoids this bad outcome
+- **However**, read committed does not prevent all race conditions: in particular it doesn't prevent the **lost update** problem, e.g. two concurrent counter increments, where the second write happens after the first transaction has already committed and so isn't a dirty write at all
+
+#### Implementing Read Committed
+
+- Read committed is a very popular isolation level, and the default in many databases
+- Dirty writes are usually prevented with **row-level locks**: when a transaction wants to modify a particular object, it must first acquire a lock on that object, and it holds the lock until the transaction commits or aborts
+  - Only one transaction can hold the lock for a given object, so any other transaction wanting to write it must wait
+- One option for preventing dirty reads is to use the same lock for reads, but in practice this doesn't work well
+  - A long-running write transaction can force many read-only transactions to wait, which harms their response time and is bad for operability
+- Instead, most databases prevent dirty reads by remembering both the old committed value and the new value set by the transaction holding the write lock
+  - While the write transaction is still in progress, other transactions reading the object are given the old committed value
+  - Once the write commits, readers see the new value
