@@ -138,3 +138,64 @@
 - Instead, most databases prevent dirty reads by remembering both the old committed value and the new value set by the transaction holding the write lock
   - While the write transaction is still in progress, other transactions reading the object are given the old committed value
   - Once the write commits, readers see the new value
+
+### Snapshot Isolation and Repeatable Read
+
+- There are still several concurrency issues that can occur with read committed isolation, e.g. a transaction can see different parts of the database at different points in time
+- E.g. Alice has $1,000 split equally across two accounts, and $100 is being transferred from account 2 to account 1. If she reads account 1 before the money arrives ($500) and account 2 after it has left ($400), $100 appears to be missing
+  - If she refreshes a moment later, the correct balances will appear
+- This is called a **non-repeatable read** or **read skew**
+- There are cases where this temporary inconsistency is a problem:
+  - **Backups**: backing up a large database can take several hours, and writes are still being made while it's happening. Some parts of the backup can end up with older data than others, and if you restore from that backup, inconsistencies like the missing money become permanent
+  - **Analytical queries**: queries that scan large parts of the database can take a long time, and can return nonsensical results if they see different parts of the database at different points in time
+- **Snapshot isolation**, also known as **multi-version concurrency control (MVCC)**, is the most common solution to this issue
+  - Each transaction reads from a **consistent snapshot** of the database, i.e. all the data that was committed when the transaction started
+  - This is helpful for long-running read-only queries, as they only see data frozen at a particular point in time
+
+#### Implementing Snapshot Isolation
+
+- Snapshot isolation is a popular feature implemented by many databases
+- Implementations typically use write locks to prevent dirty writes, but reads don't require any locks
+- A key principle is that **readers never block writers, and writers never block readers**
+- Snapshot isolation is known as a **multi-version** technique, because the database may need to keep several committed versions of an object, as different in-progress transactions may need to see it at different points in time
+  - Preventing dirty reads, by contrast, needs at most two versions of an object: the committed one, and the overwritten-but-not-yet-committed one
+- How it's implemented in PostgreSQL:
+  - Each row has a `created by` field, containing the ID of the transaction that inserted it, and a `deleted by` field, which is initially empty
+  - If a transaction deletes a row, the row isn't removed straight away. Instead it is marked for deletion by setting `deleted by` to that transaction's ID
+  - Later, a garbage collection process removes the row, once it's certain that no transaction can still access it
+  - An update is internally translated into a delete and a create: the old version is marked as deleted by the transaction, and a new version is marked as created by it
+
+![Snapshot isolation implemented with multi-version objects](../images/ch07/snapshot-isolation-mvcc.png)
+
+*Transaction 12 still reads a balance of 500 from account 2, because the version with a balance of 400 was created by the later transaction 13.*
+
+#### Visibility Rules for Observing a Consistent Snapshot
+
+- Transaction IDs are used to determine which objects a transaction can see and which are invisible to it
+- The database can present a consistent snapshot by enforcing these visibility rules:
+  - At the start of the transaction, the database makes a list of all other transactions currently in progress. Their writes are ignored, even if they later commit
+  - Any writes made by aborted transactions are ignored
+  - Any writes made by later transactions (with a higher ID) are ignored, regardless of whether they have committed
+  - All other writes are visible to the application
+- In summary, an object is visible if both of these are true:
+  - The transaction that created it had already committed when the reader's transaction started
+  - It isn't marked for deletion, or the transaction that deleted it had not yet committed when the reader's transaction started
+- By never updating values in place, and creating a new version for every change instead, the database can provide consistent snapshots with only a small overhead
+
+#### Indexes and Snapshot Isolation
+
+- How do indexes work in a multi-version database?
+- One option is to have the index point to all versions of an object, and have index queries filter out any versions that aren't visible to the current transaction
+  - In practice, many implementation details determine the performance of MVCC
+- Another approach, used by e.g. CouchDB, is **append-only/copy-on-write B-trees**, which create a new copy of each modified page instead of overwriting it
+  - Parent pages, up to the root, are also copied and updated to point to the new versions of their child pages
+  - Any pages not affected by the write remain the same
+  - Every write transaction (or batch of transactions) creates a new root, and each root is a consistent snapshot of the database at the point in time it was created
+  - **Downside**: this approach also requires a background process for compaction and garbage collection
+
+#### Repeatable Read and Naming Confusion
+
+- Some databases refer to snapshot isolation as **repeatable read**
+- The SQL standard doesn't include snapshot isolation, because it hadn't been invented yet when the standard's isolation levels were defined
+- Unfortunately, the SQL standard's definition of isolation levels is flawed, because it is ambiguous and imprecise
+- As a result, nobody really knows what repeatable read means
