@@ -199,3 +199,53 @@
 - The SQL standard doesn't include snapshot isolation, because it hadn't been invented yet when the standard's isolation levels were defined
 - Unfortunately, the SQL standard's definition of isolation levels is flawed, because it is ambiguous and imprecise
 - As a result, nobody really knows what repeatable read means
+
+### Preventing Lost Updates
+
+- The guarantees of read committed and snapshot isolation discussed so far have been primarily about what a read-only transaction can see when there are concurrent writes
+- Dirty writes are only one of the problems that can occur when transactions write concurrently. Another is the **lost update** problem
+- A lost update can occur when two transactions concurrently perform a **read-modify-write cycle** (read a value, modify it, write it back). One of the modifications can be lost, because the second write doesn't include the first modification
+  - This is also known as the later write **clobbering** the earlier write
+- It can occur in a variety of scenarios:
+  - Incrementing a counter or updating an account balance
+  - Making a change to a complex value, e.g. parsing a JSON document, modifying it, then writing back the whole document
+  - Two users editing a wiki page at the same time, where each save sends the entire page and overwrites whatever is currently in the database
+- Various solutions have been developed, since lost updates are a common problem
+
+#### Atomic Write Operations
+
+- Many databases provide **atomic update operations**, which avoid the need for read-modify-write cycles in application code
+- They are usually implemented by taking an **exclusive lock** on the object when it is read, so no other transaction can read it until the update has been applied. This is also called **cursor stability**
+- Object-relational mapping (ORM) frameworks make it easy to accidentally write code that performs unsafe read-modify-write cycles instead of using the database's atomic operations, which can cause subtle bugs
+
+#### Explicit Locking
+
+- Another option is for the application to explicitly lock the objects that are going to be updated, then perform a read-modify-write cycle
+  - Any other transaction that tries to concurrently read the same object has to wait until the first cycle has completed
+- E.g. a multiplayer game where several players can move the same piece:
+  - Atomic operations may not be sufficient, as the application also needs to ensure that a move is valid, which involves game logic that can't sensibly be implemented as a database query
+  - Instead, the application can lock the piece, check the move is valid, then update its position. The lock prevents two players from moving the same piece concurrently
+- **Downside**: you need to think carefully about the application logic, as it's easy to forget a necessary lock somewhere and introduce a race condition
+
+#### Automatically Detecting Lost Updates
+
+- Atomic operations and locks prevent lost updates by forcing read-modify-write cycles to happen sequentially
+- Another method is to allow them to execute in parallel. If the transaction manager detects a lost update, it aborts the transaction, which must then retry its read-modify-write cycle
+- An advantage is that databases can perform this check efficiently in conjunction with snapshot isolation
+
+#### Compare-and-Set
+
+- Databases that don't provide transactions sometimes provide an atomic **compare-and-set** operation
+  - If the value hasn't changed since you last read it, the update is applied
+  - If it has changed, the update has no effect, so you need to check whether it took effect and retry the read-modify-write cycle if necessary
+- If the database allows the `WHERE` clause to read from an old snapshot, this may not prevent lost updates, because the condition may be true even though another concurrent write is occurring
+  - Check that the database's compare-and-set operation is safe before relying on it
+
+#### Conflict Resolution and Replication
+
+- Additional steps are needed to prevent lost updates in replicated databases, as they have copies of the data on multiple nodes, which can potentially be modified concurrently
+- Locks and compare-and-set assume there is a single up-to-date copy of the data
+  - Databases with multi-leader or leaderless replication usually allow concurrent writes and replicate them asynchronously, so they can't guarantee this, and these techniques don't apply
+- A common approach is to allow concurrent writes to create several conflicting versions of a value (**siblings**), and use application code or special data structures to resolve and merge them afterwards
+- Atomic operations can work well in a replicated context, especially if they are **commutative** (they can be applied in a different order on different replicas and still give the same result)
+- In contrast, the **last write wins (LWW)** conflict resolution method is prone to lost updates, but it is the default in many replicated databases
