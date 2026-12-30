@@ -249,3 +249,55 @@
 - A common approach is to allow concurrent writes to create several conflicting versions of a value (**siblings**), and use application code or special data structures to resolve and merge them afterwards
 - Atomic operations can work well in a replicated context, especially if they are **commutative** (they can be applied in a different order on different replicas and still give the same result)
 - In contrast, the **last write wins (LWW)** conflict resolution method is prone to lost updates, but it is the default in many replicated databases
+
+### Preventing Write Skew and Phantoms
+
+- Dirty writes and lost updates are race conditions that can occur when two transactions concurrently write to the same object
+- There are still several other types of race conditions which can occur between concurrent writes
+- E.g. a hospital requires that at least one doctor must always be on call:
+  - Two doctors are on call, and both try to go off call at the same time
+  - Each transaction first checks that at least two doctors are on call. Under snapshot isolation both checks return 2, so both go ahead
+  - Now there are zero doctors on call, which violates the requirement
+- This anomaly is called **write skew**
+
+#### Characterizing Write Skew
+
+- Write skew is not a dirty write or a lost update, since the two transactions are modifying different objects
+- It's less obvious that this is a race condition, but if the transactions had run one after another, the second doctor would have been prevented from going off call
+- Write skew can be thought of as a generalisation of lost update: two transactions read the same objects, then update some of those objects
+  - Each may update different objects. If they update the same object, it's a dirty write or lost update instead, depending on the timing
+- While there are various ways to prevent lost updates, the options for write skew are more limited:
+  - Atomic single-object operations don't help, as multiple objects are involved
+  - Automatically detecting lost updates doesn't help either, as it doesn't detect write skew. Automatically preventing write skew requires true serializable isolation
+  - Some constraints can be enforced by the database, but constraints involving multiple objects can be quite tricky, and most databases don't have built-in support for them
+  - If you can't use serializable isolation, the next best option is probably to explicitly lock the rows the transaction depends on
+
+#### More Examples of Write Skew
+
+- There are many examples where write skew can occur:
+  - **Meeting room booking**: snapshot isolation can't prevent conflicting bookings if they are inserted concurrently
+  - **Multiplayer game**: a lock can prevent lost updates (two players moving the same piece), but it doesn't prevent two different pieces from being moved to the same position
+  - **Claiming a username**: two users concurrently check that the same name is free, then both create an account with it
+  - **Double spending**: two spending items are inserted concurrently, and together make the balance negative, without either transaction noticing the other
+
+#### Phantoms Causing Write Skew
+
+- All of the examples follow a similar pattern, although the steps can occur in a different order:
+  1. A `SELECT` query checks whether a requirement is satisfied, by searching for rows that match a condition
+  2. Depending on the result, the application chooses whether to continue
+  3. If the application goes ahead, it makes a write (`INSERT`, `UPDATE` or `DELETE`) and commits the transaction
+  4. If you repeated the `SELECT` from step 1, you would now get a different result, because the write changed which rows match the condition
+- Whether locking the rows returned in step 1 (`SELECT FOR UPDATE`) helps depends on whether those rows exist:
+  - In the doctors example, the row modified in step 3 was one of the rows returned in step 1, so locking those rows prevents the write skew
+  - The other examples check for the **absence** of rows matching a condition, and the write then adds a matching row. If the query doesn't return any rows, there is nothing to attach the locks to
+- When a write in one transaction changes the result of a search query in another transaction, this is called a **phantom**
+- Snapshot isolation avoids phantoms in read-only queries, but in read-write transactions, phantoms can lead to write skew
+
+#### Materializing Conflicts
+
+- The problem with phantoms is that there is no object to attach the locks to, so what if we artificially introduce a lock object?
+- E.g. in the meeting room booking system, you can create a table containing a row for every combination of room and time period
+  - Transactions that want to book a room lock the rows for the desired room and time period
+  - After acquiring the locks, the transaction checks for overlapping bookings and inserts the new one
+- This approach is called **materializing conflicts**, because it turns a phantom into a lock conflict on concrete rows which exist in the database
+- **Downside**: it can be hard and error-prone to work out how to materialize conflicts, which is why it is usually considered a last resort. A serializable isolation level is preferable in most cases
